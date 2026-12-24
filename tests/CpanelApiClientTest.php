@@ -192,6 +192,34 @@ test('uploads multiple files in one authenticated multipart request', function (
         ->and($history[0]['request']->getHeaderLine('Content-Type'))->toContain('multipart/form-data');
 });
 
+test('uploads files whose names are numeric', function (): void {
+    $history = [];
+    $body = '';
+    $client = cpanelTestClient([
+        static function (Request $request) use (&$body): Response {
+            $body = (string) $request->getBody();
+
+            return new Response(200, [], '{"status":1,"data":{"failed":0,"succeeded":1,"uploads":[{"file":"404","size":0,"status":1}]}}');
+        },
+    ], $history);
+    $api = new CpanelApiClient([
+        'host' => 'cpanel.example.com',
+        'username' => 'shipper',
+        'password' => 'secret',
+    ], $client);
+    $path = \tempnam(\sys_get_temp_dir(), 'shipper-upload-');
+    expect($path)->toBeString();
+
+    try {
+        $result = $api->uploadFiles('/app', ['404' => $path]);
+    } finally {
+        @\unlink($path);
+    }
+
+    expect($result['success'])->toBeTrue()
+        ->and($body)->toContain('filename="404"');
+});
+
 test('uses cpanel API token authorization when configured', function (): void {
     $history = [];
     $client = cpanelTestClient([

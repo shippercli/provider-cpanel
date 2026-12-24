@@ -151,7 +151,8 @@ final class CpanelApiClient implements CpanelApiClientInterface
             $options['multipart'][] = [
                 'name' => 'file-'.\count($handles),
                 'contents' => $handle,
-                'filename' => $remoteFilename,
+                // PHP turns numeric array keys such as "404" into integers.
+                'filename' => (string) $remoteFilename,
             ];
         }
 
