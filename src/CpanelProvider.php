@@ -719,12 +719,14 @@ final class CpanelProvider implements
 
             $result = $this->api()->api2('Park', 'park', $parameters);
             $created = $result['success'];
-            if (! $created && $this->reconcileAliasCreation($alias, $profile, $result)) {
-                $created = true;
-            }
-
-            if (! $created && ! $this->isAlreadyExists($result['message'])) {
-                $this->required($result, "Create cPanel domain alias {$alias}");
+            if (! $created) {
+                $exists = $this->reconcileAliasCreation($alias, $profile, $result);
+                // Only a timed-out request may have created the alias. After a refusal, an alias
+                // that is present belongs to the account and destroy must leave it in place.
+                $created = $exists && $this->isAmbiguousTimeout($result['message']);
+                if (! $exists && ! $this->isAlreadyExists($result['message'])) {
+                    $this->required($result, "Create cPanel domain alias {$alias}");
+                }
             }
 
             $state[] = [
