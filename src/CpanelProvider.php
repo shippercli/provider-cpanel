@@ -526,12 +526,14 @@ final class CpanelProvider implements
             }
 
             $deployDirectory = $this->relativeHomePath($deployPath);
-            $this->cleanManagedDirectory($deployDirectory);
+            // The manifest records resources outside the archive, so keep the current one.
+            $this->cleanManagedDirectory($deployDirectory, preserveManifest: true);
             $this->ensureRemoteDirectory($deployDirectory);
 
             $tar = $this->stringCpanelOption($profile, 'tar_path', '/usr/bin/tar');
             $command = \escapeshellarg($tar).' -xzf '.\escapeshellarg($selected['path'])
-                .' -C '.\escapeshellarg($this->absolutePath($deployPath));
+                .' -C '.\escapeshellarg($this->absolutePath($deployPath))
+                .' --exclude='.\escapeshellarg('./'.self::MANIFEST_FILENAME);
             $this->runOneTimeCommand("Restore cPanel release {$selected['id']}", $command, $profile);
 
             return true;

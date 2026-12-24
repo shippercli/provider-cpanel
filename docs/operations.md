@@ -37,7 +37,9 @@ shipper rollback app --profile=production --release=20260727010101-deadbeef
 
 Release identifiers cannot contain paths. Shipper cleans only the
 manifest-owned deployment path, preserves `.well-known`, and extracts the
-selected archive through a monitored account task.
+selected archive through a monitored account task. Databases, cron jobs and other
+account resources are not rolled back, so the current ownership manifest stays in
+place instead of the archived one. If extraction fails, run rollback again.
 
 ## Transport error diagnostics
 
