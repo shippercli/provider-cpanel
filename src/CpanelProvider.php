@@ -994,12 +994,11 @@ final class CpanelProvider implements
         }
 
         if ($this->repositoryUrl($project) !== '') {
-            try {
+            // Only the feature itself being unavailable selects Fileman. A clone or deployment
+            // failure must surface instead of publishing local files.
+            $repositories = $this->api()->uapi('VersionControl', 'retrieve');
+            if ($repositories['success'] || ! $this->isUnavailableFeature($repositories['message'])) {
                 return $this->deployWithGit($project, $profile);
-            } catch (RuntimeException $exception) {
-                if (! $this->isUnavailableFeature($exception->getMessage())) {
-                    throw $exception;
-                }
             }
         }
 
