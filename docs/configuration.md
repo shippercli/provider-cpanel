@@ -76,6 +76,14 @@ literal values, including dollar signs, Unicode, quotes, backslashes, and line
 breaks. Laravel reads `${OTHER_VARIABLE}` in a value literally. Shipper
 resolves configuration placeholders before writing the file.
 
+Fileman deployments with a `web_directory` keep the project in `app/` below the
+document root. For `php` and `static` runtimes Shipper adds access rules to
+`app/.htaccess` so Apache serves only `app/<web_directory>` from it; rules from
+the project's own root `.htaccess` follow them. This relies on the web
+server honoring `.htaccess` files with `mod_rewrite`. With `web_directory: /` the generated `.env` is placed in the
+document root itself: deny access to it in the project's `.htaccess`. Git
+deployments must likewise protect the files their `.cpanel.yml` copies.
+
 ## Releases
 
 ```yaml

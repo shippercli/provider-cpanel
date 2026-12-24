@@ -352,8 +352,9 @@ final class CpanelProvider implements
                 'aliases' => $aliasState,
                 'deploy_path' => $this->deployPath($profile),
                 'previous_release' => $previousRelease,
-                'deployment' => $deploymentState,
-                'runtime' => $runtime,
+                // The manifest is stored in the document root, so it holds only what later operations read.
+                'deployment' => $this->deploymentStatusSummary($deploymentState),
+                'runtime' => $this->runtimeStatusSummary($runtime),
                 'passenger' => $passengerState,
                 'dependencies' => $dependencyState,
                 'databases' => $databaseState['resources'],
@@ -1012,7 +1013,7 @@ final class CpanelProvider implements
     private function deployWithFileman(object $project, object $profile): array
     {
         $deployPath = $this->deployPath($profile);
-        $archivePath = $this->buildArchive($project);
+        $archivePath = $this->buildArchive($project, $this->runtimeConfig($project, $profile)['type']);
         $deployDirectory = $this->relativeHomePath($deployPath);
 
         try {
@@ -1975,7 +1976,8 @@ final class CpanelProvider implements
         $filename = \gmdate('YmdHis').'-'.\bin2hex(\random_bytes(4)).self::RELEASE_EXTENSION;
         $releasePath = $releaseDirectory.'/'.$filename;
         $tar = $this->stringCpanelOption($profile, 'tar_path', '/usr/bin/tar');
-        $command = \escapeshellarg($tar).' -czf '.\escapeshellarg($releasePath)
+        // The archive contains environment files; other accounts on a shared host must not read it.
+        $command = 'umask 077; '.\escapeshellarg($tar).' -czf '.\escapeshellarg($releasePath)
             .' -C '.\escapeshellarg($this->absolutePath($deployPath)).' .';
         $this->runOneTimeCommand('Archive current cPanel release', $command, $profile);
         $this->pruneReleases(
@@ -2635,7 +2637,7 @@ final class CpanelProvider implements
         return \trim($entry, '/');
     }
 
-    private function buildArchive(object $project): string
+    private function buildArchive(object $project, string $runtimeType): string
     {
         $source = $this->resolveProjectPath($this->projectPath($project));
         if (! \is_dir($source)) {
@@ -2650,6 +2652,8 @@ final class CpanelProvider implements
 
         $webDirectory = \trim($this->projectWebDirectory($project), '/');
         $exclusions = ['.git', '.github', 'node_modules', self::MANIFEST_FILENAME];
+        // Passenger serves its application directory itself; Apache would expose app/ as plain files.
+        $protectApplication = $webDirectory !== '' && \in_array($runtimeType, ['php', 'static'], true);
 
         try {
             $iterator = new RecursiveIteratorIterator(
@@ -2692,11 +2696,31 @@ final class CpanelProvider implements
                     }
                 }
             }
+            if ($protectApplication) {
+                $existing = \is_file($source.'/.htaccess') ? (string) \file_get_contents($source.'/.htaccess') : '';
+                $zip->addFromString('app/.htaccess', $this->applicationAccessRules($webDirectory).$existing);
+            }
         } finally {
             $zip->close();
         }
 
         return $archive;
+    }
+
+    /**
+     * Fileman deployments place the project in app/ below the document root. Only its public
+     * directory may be served, which also keeps a document root set to app/<web_directory> working.
+     */
+    private function applicationAccessRules(string $webDirectory): string
+    {
+        $rules = "# Added by Shipper: application sources are private\n"
+            ."<FilesMatch \"^\\.env\">\n    Require all denied\n</FilesMatch>\n";
+        if (\preg_match('#^[A-Za-z0-9._/-]+$#', $webDirectory) !== 1) {
+            return $rules;
+        }
+
+        // Rewrite patterns are per directory, so this holds for either document root.
+        return $rules."RewriteEngine On\nRewriteRule !^".\str_replace('.', '\\.', $webDirectory)."(/|$) - [F]\n";
     }
 
     /**
