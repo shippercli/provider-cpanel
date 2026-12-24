@@ -87,3 +87,9 @@ project and profile. It removes only resources recorded as Shipper-created:
 - the safe managed deployment path
 
 Account roots, `/`, and `/public_html` are protected from recursive deletion.
+For these paths destroy removes only `.shipper-manifest.json`; delete the
+application files yourself.
+
+If destroy stops partway, correct the reported problem and run it again. A
+resource that cPanel no longer lists counts as removed. The command still fails
+when the resource is listed or its inventory cannot be read.
