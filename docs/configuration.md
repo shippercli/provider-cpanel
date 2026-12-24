@@ -29,6 +29,13 @@
 `auto` uses cPanel Git when the project has a repository URL and the account
 supports Git. It falls back to Fileman only when Git is unavailable.
 
+`deploy_path` is relative to the account home and must not resolve to the home
+itself or to `mail`, `etc`, `ssl`, `.ssh`, `.cpanel` or `.shipper`, because the
+cleanup before upload would remove account data. Validation and apply refuse
+these paths. A domain such as `mail.example.com` defaults to `/mail`, so set
+`deploy_path` explicitly for it. Destroy and rollback never clear `/public_html`,
+however the path is written, nor its `/www` alias.
+
 cPanel Git repositories must not share the domain document root. Keep
 `cpanel.repository_root` separate from `deploy_path`, and commit a `.cpanel.yml`
 file that copies the intended deployment files into the document root.
