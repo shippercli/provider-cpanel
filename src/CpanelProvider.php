@@ -2162,8 +2162,11 @@ final class CpanelProvider implements
 
         $name = $passenger['name'] ?? null;
         if (\is_string($name) && $name !== '') {
-            $this->required(
+            $this->requireDeletion(
                 $this->api()->uapi('PassengerApps', 'unregister_application', ['name' => $name]),
+                fn (): array => $this->api()->uapi('PassengerApps', 'list_applications'),
+                ['name'],
+                $name,
                 "Remove cPanel Passenger application {$name}",
             );
         }
@@ -2190,16 +2193,22 @@ final class CpanelProvider implements
 
             if ((bool) ($database['user_created'] ?? false) && \is_string($user) && $user !== '') {
                 $module = $type === 'postgresql' ? 'Postgresql' : 'Mysql';
-                $this->required(
+                $this->requireDeletion(
                     $this->api()->uapi($module, 'delete_user', ['name' => $user]),
+                    fn (): array => $this->api()->uapi($module, 'list_users'),
+                    ['user', 'name'],
+                    $user,
                     "Delete Shipper-managed cPanel database user {$user}",
                 );
             }
 
             if ((bool) ($database['database_created'] ?? false) && \is_string($name) && $name !== '') {
                 $module = $type === 'postgresql' ? 'Postgresql' : 'Mysql';
-                $this->required(
+                $this->requireDeletion(
                     $this->api()->uapi($module, 'delete_database', ['name' => $name]),
+                    fn (): array => $this->api()->uapi($module, 'list_databases'),
+                    ['database', 'name'],
+                    $name,
                     "Delete Shipper-managed cPanel database {$name}",
                 );
             }
@@ -2220,8 +2229,11 @@ final class CpanelProvider implements
 
         $root = $deployment['repository_root'] ?? null;
         if (\is_string($root) && $root !== '') {
-            $this->required(
+            $this->requireDeletion(
                 $this->api()->uapi('VersionControl', 'delete', ['repository_root' => $root]),
+                fn (): array => $this->api()->uapi('VersionControl', 'retrieve'),
+                ['repository_root'],
+                $root,
                 "Delete Shipper-managed cPanel Git repository {$root}",
             );
         }
@@ -2299,6 +2311,39 @@ final class CpanelProvider implements
         }
     }
 
+    /**
+     * Destroy keeps its manifest until the end, so a retry repeats deletions that already succeeded.
+     * Accept a refused deletion only when a readable inventory no longer lists the resource.
+     *
+     * @param array{success: bool, message: string, data: mixed, raw: array<string, mixed>} $deletion
+     * @param \Closure(): array{success: bool, message: string, data: mixed, raw: array<string, mixed>} $inventory
+     * @param array<int, string> $keys
+     */
+    private function requireDeletion(
+        array $deletion,
+        \Closure $inventory,
+        array $keys,
+        string $identity,
+        string $operation,
+    ): void {
+        if ($deletion['success']) {
+            return;
+        }
+
+        $listing = $inventory();
+        if ($listing['success'] && \is_array($listing['data']) && ! \in_array($identity, $listing['data'], true)) {
+            $listed = false;
+            foreach ($keys as $key) {
+                $listed = $listed || $this->containsValueAtKey($listing['data'], $key, $identity);
+            }
+            if (! $listed) {
+                return;
+            }
+        }
+
+        $this->required($deletion, $operation);
+    }
+
     /** @param array{success: bool, message: string, data: mixed, raw: array<string, mixed>} $deletion */
     private function requireDomainDeletion(array $deletion, string $domain, object $profile, string $operation): void
     {
@@ -2358,7 +2403,18 @@ final class CpanelProvider implements
     private function destroyFiles(array $manifest): void
     {
         $path = $manifest['deploy_path'] ?? null;
-        if (! \is_string($path) || ! $this->isSafeManagedPath($path)) {
+        if (! \is_string($path)) {
+            return;
+        }
+        if (! $this->isSafeManagedPath($path)) {
+            // Keep the protected directory but not the ownership record: a leftover manifest reports
+            // the deployment as live and lets a later apply claim resources recreated by the user.
+            $this->required($this->api()->api2('Fileman', 'fileop', [
+                'op' => 'trash',
+                'sourcefiles' => $this->relativeHomePath($path.'/'.self::MANIFEST_FILENAME),
+                'doubledecode' => 1,
+            ]), "Remove cPanel deployment manifest from {$path}");
+
             return;
         }
 

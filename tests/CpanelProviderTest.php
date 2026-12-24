@@ -1039,7 +1039,10 @@ test('destroy protects the account web root', function (): void {
             'deploy_path' => '/public_html',
         ]),
     ))->toBeTrue()
-        ->and(cpanelProviderCalls($client, 'api2', 'Fileman', 'fileop'))->toHaveCount(0);
+        ->and(\array_column(
+            \array_column(cpanelProviderCalls($client, 'api2', 'Fileman', 'fileop'), 'parameters'),
+            'sourcefiles',
+        ))->toBe(['public_html/.shipper-manifest.json']);
 });
 
 test('provider reports cpanel API failures without throwing from apply', function (): void {

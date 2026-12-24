@@ -424,8 +424,10 @@ final class CpanelAccountResourceManager
         if (! (bool) ($account['delete_data'] ?? false)) {
             $parameters['flags'] = 'passwd';
         }
-        $this->required(
+        $this->requireDeletion(
             $this->api->uapi('Email', 'delete_pop', $parameters),
+            fn (): array => $this->api->uapi('Email', 'list_pops', ['skip_main' => 1]),
+            [['email' => $address], ['login' => $address]],
             "Delete Shipper-managed cPanel email account {$address}",
         );
     }
@@ -440,10 +442,15 @@ final class CpanelAccountResourceManager
             return;
         }
 
-        $this->required($this->api->uapi('Email', 'delete_forwarder', [
-            'address' => $address,
-            'forwarder' => $destination,
-        ]), "Delete Shipper-managed cPanel email forwarder {$address}");
+        $this->requireDeletion(
+            $this->api->uapi('Email', 'delete_forwarder', [
+                'address' => $address,
+                'forwarder' => $destination,
+            ]),
+            fn (): array => $this->api->uapi('Email', 'list_forwarders'),
+            [['dest' => $address, 'forward' => $destination]],
+            "Delete Shipper-managed cPanel email forwarder {$address}",
+        );
     }
 
     /** @param array<string, mixed> $account */
@@ -455,11 +462,43 @@ final class CpanelAccountResourceManager
             return;
         }
 
-        $this->required($this->api->uapi('Ftp', 'delete_ftp', [
-            'user' => $user,
-            'domain' => $domain,
-            'destroy' => (bool) ($account['delete_home'] ?? false) ? 1 : 0,
-        ]), "Delete Shipper-managed cPanel FTP account {$user}@{$domain}");
+        $this->requireDeletion(
+            $this->api->uapi('Ftp', 'delete_ftp', [
+                'user' => $user,
+                'domain' => $domain,
+                'destroy' => (bool) ($account['delete_home'] ?? false) ? 1 : 0,
+            ]),
+            fn (): array => $this->api->uapi('Ftp', 'list_ftp'),
+            [['user' => $user], ['user' => $user.'@'.$domain]],
+            "Delete Shipper-managed cPanel FTP account {$user}@{$domain}",
+        );
+    }
+
+    /**
+     * Accept a refused deletion only when a readable inventory no longer lists the resource,
+     * so a destroy that stopped halfway can be repeated.
+     *
+     * @param \Closure(): array{success: bool, message: string, data: mixed, raw: array<string, mixed>} $inventory
+     * @param array<int, array<string, string>> $identities
+     */
+    private function requireDeletion(array $deletion, \Closure $inventory, array $identities, string $operation): void
+    {
+        if ($deletion['success']) {
+            return;
+        }
+
+        $listing = $inventory();
+        if ($listing['success'] && \is_array($listing['data'])) {
+            foreach ($identities as $identity) {
+                if ($this->recordExists($listing['data'], $identity)) {
+                    $this->required($deletion, $operation);
+                }
+            }
+
+            return;
+        }
+
+        $this->required($deletion, $operation);
     }
 
     /**
