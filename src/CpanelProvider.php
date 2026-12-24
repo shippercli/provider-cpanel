@@ -30,6 +30,9 @@ final class CpanelProvider implements
 
     private const RELEASE_FILENAME_PATTERN = '/^\d{14}-[a-f0-9]{8}\.tar\.gz$/';
 
+    /** Account directories that hold mail, credentials or release archives rather than a deployment. */
+    private const RESERVED_ACCOUNT_DIRECTORIES = ['.cpanel', '.shipper', '.ssh', 'etc', 'mail', 'ssl'];
+
     private const SUPPORTED_DEPLOYMENT_METHODS = ['auto', 'fileman', 'git'];
 
     private const SUPPORTED_RUNTIME_TYPES = ['static', 'php', 'nodejs', 'python', 'ruby'];
@@ -104,6 +107,12 @@ final class CpanelProvider implements
 
         if ($this->domain($profile) === '') {
             $errors[] = 'Domain is required for profile';
+        }
+
+        try {
+            $this->assertDeployablePath($this->deployPath($profile), $this->stringConfig('home_directory'));
+        } catch (RuntimeException $exception) {
+            $errors[] = $exception->getMessage();
         }
 
         $method = $this->deploymentMethod($project, $profile);
@@ -265,6 +274,7 @@ final class CpanelProvider implements
 
         try {
             $context = $this->context($project, $profile);
+            $this->assertDeployablePath($this->deployPath($profile), $this->resolveHomeDirectory());
             $previousManifest = $this->readManifest($profile);
             if ($previousManifest !== null && ! $this->manifestMatches($previousManifest, $project, $profile)) {
                 throw new RuntimeException(
@@ -3299,9 +3309,39 @@ final class CpanelProvider implements
 
     private function isSafeManagedPath(string $path): bool
     {
-        $path = $this->normalizeRemotePath($path);
+        $relative = $this->accountRelativePath($path, $this->resolveHomeDirectory());
 
-        return ! \in_array($path, ['/', '/public_html', $this->resolveHomeDirectory()], true);
+        // cPanel links www to public_html.
+        return ! \in_array($relative, ['', 'public_html', 'www', ...self::RESERVED_ACCOUNT_DIRECTORIES], true);
+    }
+
+    private function assertDeployablePath(string $path, string $home): void
+    {
+        $relative = $this->accountRelativePath($path, $home);
+        if ($relative === '') {
+            throw new RuntimeException('cPanel deploy_path must not be the account home directory');
+        }
+        if (\in_array($relative, self::RESERVED_ACCOUNT_DIRECTORIES, true)) {
+            throw new RuntimeException(
+                "cPanel deploy_path must not be the reserved account directory {$relative}; set deploy_path explicitly",
+            );
+        }
+    }
+
+    /** Resolve the aliases of one account path (absolute, "." and repeated separators) to a single form. */
+    private function accountRelativePath(string $path, string $home): string
+    {
+        $canonical = fn (string $value): string => \implode('/', \array_filter(
+            \explode('/', $this->normalizeRemotePath($value)),
+            static fn (string $segment): bool => $segment !== '' && $segment !== '.',
+        ));
+        $path = $canonical($path);
+        $home = $canonical($home);
+        if ($home === '') {
+            return $path;
+        }
+
+        return $path === $home ? '' : (\str_starts_with($path, $home.'/') ? \substr($path, \strlen($home) + 1) : $path);
     }
 
     private function resolveProjectPath(string $path): string
