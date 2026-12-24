@@ -328,8 +328,8 @@ final class CpanelProvider implements
             }
 
             $dependencyState = $this->installPhpDependencies($project, $profile, $runtime);
-            $cronState = $this->reconcileCron($project, $profile);
-            $redirectState = $this->reconcileRedirects($project, $profile);
+            $cronState = $this->reconcileCron($project, $profile, $previousManifest);
+            $redirectState = $this->reconcileRedirects($project, $profile, $previousManifest);
             $sslState = $this->configureSsl($project, $profile);
             $aliasState = $this->ensureAliases($profile, $domainState);
             $aliasState = $this->preserveOwnershipList(
@@ -1543,25 +1543,37 @@ final class CpanelProvider implements
     }
 
     /**
+     * @param array<string, mixed>|null $previousManifest
+     *
      * @return array<int, array{name: string, marker: string, linekey: string|null}>
      */
-    private function reconcileCron(object $project, object $profile): array
+    private function reconcileCron(object $project, object $profile, ?array $previousManifest): array
     {
         $configured = $this->cronConfigs($project, $profile);
-        if ($configured === []) {
+        if ($configured === [] && ($previousManifest['cron'] ?? []) === []) {
             return [];
         }
 
+        // Reject an unusable schedule before removing the job it replaces.
+        $expressions = [];
+        foreach ($configured as $name => $cron) {
+            if ($cron['enabled']) {
+                $expressions[$name] = $this->cronExpression($cron['frequency']);
+            }
+        }
+
+        $prefix = '# shipper:'.$this->slug($this->projectName($project)).':'.$this->slug($this->profileName($profile)).':';
         $existing = $this->required($this->api()->api2('Cron', 'listcron'), 'List cPanel cron jobs');
         $state = [];
+        $markers = [];
 
         foreach ($configured as $name => $cron) {
-            $marker = '# shipper:'.$this->slug($this->projectName($project)).':'.$this->slug($this->profileName($profile)).':'.$this->slug($name);
-            foreach ($this->recordsContaining($existing, 'command', $marker) as $record) {
-                $linekey = $record['linekey'] ?? null;
-                if (\is_string($linekey) || \is_int($linekey)) {
+            $marker = $prefix.$this->slug($name);
+            $markers[] = $marker;
+            foreach ($this->cronRecords($existing, $prefix) as $record) {
+                if ($record['marker'] === $marker) {
                     $this->required(
-                        $this->api()->api2('Cron', 'remove_line', ['linekey' => (string) $linekey]),
+                        $this->api()->api2('Cron', 'remove_line', ['linekey' => $record['linekey']]),
                         "Remove previous cPanel cron job {$name}",
                     );
                 }
@@ -1571,7 +1583,7 @@ final class CpanelProvider implements
                 continue;
             }
 
-            [$minute, $hour, $day, $month, $weekday] = $this->cronExpression($cron['frequency']);
+            [$minute, $hour, $day, $month, $weekday] = $expressions[$name];
             $result = $this->required($this->api()->api2('Cron', 'add_line', [
                 'command' => $cron['command'].' '.$marker,
                 'minute' => $minute,
@@ -1589,13 +1601,43 @@ final class CpanelProvider implements
             ];
         }
 
+        foreach ($this->cronRecords($existing, $prefix) as $record) {
+            if (! \in_array($record['marker'], $markers, true)) {
+                $this->required(
+                    $this->api()->api2('Cron', 'remove_line', ['linekey' => $record['linekey']]),
+                    'Remove cPanel cron job no longer configured',
+                );
+            }
+        }
+
         return $state;
     }
 
     /**
+     * Shipper appends its marker to the command, so only a marker ending the line identifies the job.
+     *
+     * @return array<int, array{marker: string, linekey: string}>
+     */
+    private function cronRecords(mixed $existing, string $prefix): array
+    {
+        $records = [];
+        foreach ($this->recordsContaining($existing, 'command', $prefix) as $record) {
+            $linekey = $record['linekey'] ?? null;
+            if ((\is_string($linekey) || \is_int($linekey))
+                && \preg_match('/ ('.\preg_quote($prefix, '/').'[a-z0-9:-]+)\s*$/', $record['command'], $matches) === 1) {
+                $records[] = ['marker' => $matches[1], 'linekey' => (string) $linekey];
+            }
+        }
+
+        return $records;
+    }
+
+    /**
+     * @param array<string, mixed>|null $previousManifest
+     *
      * @return array<int, array{domain: string, source: string}>
      */
-    private function reconcileRedirects(object $project, object $profile): array
+    private function reconcileRedirects(object $project, object $profile, ?array $previousManifest): array
     {
         $state = [];
         foreach ($this->redirectConfigs($project, $profile) as $redirect) {
@@ -1622,6 +1664,17 @@ final class CpanelProvider implements
                 'domain' => $domain,
                 'source' => $source,
             ];
+        }
+
+        $previous = $previousManifest['redirects'] ?? null;
+        foreach (\is_array($previous) ? $previous : [] as $redirect) {
+            if (\is_array($redirect) && \is_string($redirect['domain'] ?? null) && \is_string($redirect['source'] ?? null)
+                && ! \in_array(['domain' => $redirect['domain'], 'source' => $redirect['source']], $state, true)) {
+                $this->api()->uapi('Mime', 'delete_redirect', [
+                    'domain' => $redirect['domain'],
+                    'src' => $redirect['source'],
+                ]);
+            }
         }
 
         return $state;
@@ -2131,12 +2184,29 @@ final class CpanelProvider implements
     private function destroyCron(array $manifest): void
     {
         $cron = $manifest['cron'] ?? [];
-        if (! \is_array($cron)) {
+        if (! \is_array($cron) || $cron === []) {
             return;
         }
 
+        $existing = $this->required($this->api()->api2('Cron', 'listcron'), 'List cPanel cron jobs');
+
         foreach ($cron as $job) {
             if (! \is_array($job)) {
+                continue;
+            }
+
+            // The marker survives line key changes and shows whether an earlier destroy removed the job.
+            $marker = $job['marker'] ?? null;
+            if (\is_array($existing) && \is_string($marker) && $marker !== '') {
+                foreach ($this->cronRecords($existing, '# shipper:') as $record) {
+                    if ($record['marker'] === $marker) {
+                        $this->required(
+                            $this->api()->api2('Cron', 'remove_line', ['linekey' => $record['linekey']]),
+                            'Remove Shipper-managed cPanel cron job',
+                        );
+                    }
+                }
+
                 continue;
             }
 
