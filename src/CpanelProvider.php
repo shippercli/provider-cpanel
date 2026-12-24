@@ -1016,13 +1016,14 @@ final class CpanelProvider implements
         $deployDirectory = $this->relativeHomePath($deployPath);
 
         try {
+            // Settle everything that can fail locally before the live directory is cleaned.
+            $extraction = $this->archiveExtractionMethod($profile, $archivePath);
             $this->ensureRemoteDirectory($deployDirectory);
 
             if ($this->boolCpanelOption($profile, 'clean', true)) {
                 $this->cleanManagedDirectory($deployDirectory, preserveManifest: true);
             }
 
-            $extraction = $this->archiveExtractionMethod($profile, $archivePath);
             if ($extraction === 'cron') {
                 $archiveName = '.shipper-release-'.\bin2hex(\random_bytes(8)).'.zip';
                 $this->required(
@@ -1035,7 +1036,7 @@ final class CpanelProvider implements
                 $unzip = $this->stringCpanelOption($profile, 'unzip_path', '/usr/bin/unzip');
                 $command = \escapeshellarg($unzip).' -oq '.\escapeshellarg($remoteArchive)
                     .' -d '.\escapeshellarg($absoluteDeployDirectory)
-                    .' && /bin/rm -f '.\escapeshellarg($remoteArchive);
+                    .'; status=$?; /bin/rm -f '.\escapeshellarg($remoteArchive).'; exit $status';
                 $this->runOneTimeCommand('Extract cPanel deployment archive', $command, $profile);
             } else {
                 $this->uploadArchiveContents($archivePath, $deployDirectory);
@@ -2660,7 +2661,8 @@ final class CpanelProvider implements
             foreach ($iterator as $item) {
                 $path = $item->getPathname();
                 $relative = \str_replace('\\', '/', \substr($path, \strlen(\rtrim($source, '/').'/')));
-                if ($relative === '' || $this->isExcludedPath($relative, $exclusions)) {
+                if ($relative === '' || $this->isExcludedPath($relative, $exclusions)
+                    || ($item->isLink() && ! \file_exists($path))) {
                     continue;
                 }
 
@@ -2693,7 +2695,16 @@ final class CpanelProvider implements
                 }
             }
         } finally {
-            $zip->close();
+            $written = @$zip->close();
+        }
+
+        if (! $written) {
+            @\unlink($archive);
+
+            throw new RuntimeException("Unable to write deployment archive from {$source}");
+        }
+        if (! \is_file($archive)) {
+            throw new RuntimeException("Project path contains no deployable files: {$source}");
         }
 
         return $archive;
