@@ -90,6 +90,14 @@ Release archives are stored under
 They contain only the managed deployment files, not a full cPanel account or
 database backup.
 
+## Cron jobs and redirects
+
+Every job Shipper schedules ends with a `# shipper:<project>:<profile>:<name>`
+marker. Apply replaces the job with the same marker, removes marked jobs of the
+same project and profile that are no longer configured, and leaves every other
+crontab line alone. Redirects recorded by the previous apply are deleted when
+they are disabled or dropped from the configuration.
+
 ## DNS records
 
 DNS records are opt-in and require a zone that the cPanel account can edit.
