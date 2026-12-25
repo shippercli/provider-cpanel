@@ -1593,3 +1593,87 @@ test('plan summarizes runtime without exposing php ini configuration', function 
     expect(json_encode($plan, JSON_THROW_ON_ERROR))->not->toContain('private-plan-token');
     expect($plan['runtime']['version'])->toBe('8.4');
 });
+
+test('undeclared databases are kept in the manifest and deleted only when opted in', function (bool $reconcile): void {
+    $directory = cpanelProviderFixture();
+    $client = new FakeCpanelApiClient;
+    $config = ['deployment_method' => 'fileman', 'reconcile_databases' => $reconcile];
+    $provider = cpanelProviderWithExistingDomain($client, $config);
+    $project = new CpanelTestProject($directory);
+    $database = static fn (string $name, string $user): array => ['type' => 'mysql', 'name' => $name, 'user' => $user, 'password' => 'database-secret'];
+    $profile = static fn (array $databases): CpanelTestProfile => new CpanelTestProfile([
+        'domain' => 'app.example.com', 'deploy_path' => '/app', 'runtime' => ['type' => 'static'], 'databases' => $databases,
+    ]);
+    $deploy = static function (array $databases, array $existing, array $users) use ($client, $provider, $project, $profile): array {
+        $client->calls = [];
+        $client->responses['uapi:Mysql:list_databases'] = $client->success(\array_map(static fn (string $name): array => ['database' => $name], $existing));
+        $client->responses['uapi:Mysql:list_users'] = $client->success(\array_map(static fn (string $name): array => ['user' => $name], $users));
+        $plan = $provider->plan($project, $profile($databases))['actions'];
+        expect($provider->apply($project, $profile($databases)))->toBeTrue($provider->getLastError());
+        $manifest = $client->uploadedFiles['.shipper-manifest.json'];
+        $client->responses['uapi:Fileman:get_file_content'] = $client->success(['content' => $manifest]);
+
+        return [\array_values(\array_filter($plan, static fn (string $action): bool => \str_contains($action, 'no longer declared'))), \json_decode($manifest, true)['databases']];
+    };
+    $deleted = static fn (): array => [
+        \array_column(\array_column(cpanelProviderCalls($client, 'uapi', 'Mysql', 'delete_database'), 'parameters'), 'name'),
+        \array_column(\array_column(cpanelProviderCalls($client, 'uapi', 'Mysql', 'delete_user'), 'parameters'), 'name'),
+    ];
+
+    $main = $database('main', 'app');
+    $deploy([$main, $database('old', 'app'), $database('stats', 'stats'), $database('manual', 'app')], ['shipper_manual'], []);
+    [$plan, $databases] = $deploy([$main], ['shipper_main', 'shipper_old', 'shipper_stats', 'shipper_manual'], ['shipper_app', 'shipper_stats']);
+
+    if ($reconcile) {
+        expect($plan)->toBe([
+            'Delete database and its data, no longer declared: shipper_old',
+            'Delete database and its data, no longer declared: shipper_stats',
+        ])
+            // The user of "old" is still used by "main"; "manual" existed before Shipper.
+            ->and($deleted())->toBe([['shipper_old', 'shipper_stats'], ['shipper_stats']])
+            ->and(\array_column($databases, 'name'))->toBe(['shipper_main']);
+    } else {
+        expect($plan)->toBe([
+            'Keep database, no longer declared: shipper_old (set reconcile_databases: true to delete it)',
+            'Keep database, no longer declared: shipper_stats (set reconcile_databases: true to delete it)',
+        ])
+            ->and($deleted())->toBe([[], []])
+            ->and(\array_column($databases, 'name'))->toBe(['shipper_main', 'shipper_old', 'shipper_stats']);
+        // Declaring it again restores normal ownership.
+        [, $databases] = $deploy([$main, $database('old', 'app')], ['shipper_main', 'shipper_old', 'shipper_stats'], ['shipper_app', 'shipper_stats']);
+        expect($databases[1])->toMatchArray(['name' => 'shipper_old', 'database_created' => true])->not->toHaveKey('undeclared');
+    }
+
+    $client->calls = [];
+    expect($provider->destroy($project, $profile([$main])))->toBeTrue($provider->getLastError())
+        ->and($deleted()[0])->toBe($reconcile ? ['shipper_main'] : ['shipper_main', 'shipper_old']);
+})->with([false, true]);
+
+test('a failed deletion of an undeclared database stays in the manifest for a retry', function (): void {
+    $directory = cpanelProviderFixture();
+    $client = new FakeCpanelApiClient;
+    $provider = cpanelProviderWithExistingDomain($client, ['deployment_method' => 'fileman', 'reconcile_databases' => true]);
+    $client->responses['uapi:Fileman:get_file_content'] = $client->success(['content' => \json_encode([
+        'project' => 'sample', 'profile' => 'production', 'deploy_path' => '/app',
+        'databases' => [['type' => 'postgresql', 'name' => 'shipper_old', 'user' => 'shipper_old', 'database_created' => true, 'user_created' => true]],
+    ])]);
+    $client->responses['uapi:Postgresql:list_databases'] = $client->success([['database' => 'shipper_old']]);
+    $client->responses['uapi:Postgresql:delete_database'] = ['success' => false, 'message' => 'busy', 'data' => null, 'raw' => []];
+    $project = new CpanelTestProject($directory);
+    $profile = new CpanelTestProfile(['domain' => 'app.example.com', 'deploy_path' => '/app', 'runtime' => ['type' => 'static']]);
+
+    expect($provider->apply($project, $profile))->toBeFalse()
+        ->and($provider->getLastError())->toContain('shipper_old')
+        ->and(\json_decode($client->uploadedFiles['.shipper-manifest.json'], true)['databases'][0])
+        ->toMatchArray(['name' => 'shipper_old', 'database_created' => true, 'undeclared' => true]);
+
+    $client->responses['uapi:Postgresql:list_databases'] = $client->success([]);
+    $client->responses['uapi:Postgresql:list_users'] = $client->success(['shipper_old']);
+    $client->calls = [];
+    expect($provider->validate($project, $profile))->toBe([])
+        ->and((new CpanelProvider(['reconcile_databases' => 'yes'], $client))->validate($project, $profile))
+        ->toContain('cPanel reconcile_databases must be true or false')
+        ->and($provider->apply($project, $profile))->toBeTrue($provider->getLastError())
+        ->and(cpanelProviderCalls($client, 'uapi', 'Postgresql', 'delete_database'))->toBe([])
+        ->and(\json_decode($client->uploadedFiles['.shipper-manifest.json'], true)['databases'])->toBe([]);
+});

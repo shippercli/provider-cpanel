@@ -71,6 +71,24 @@ databases:
 names with the account username. Shipper injects the resolved names into the
 deployment environment.
 
+### Databases that are no longer declared
+
+A database that is removed from the configuration, or renamed, is kept with its
+data. Set `reconcile_databases: true` in the provider configuration to let apply
+delete it after a successful deployment:
+
+```yaml
+providers:
+  cpanel:
+    reconcile_databases: true
+```
+
+`plan` lists every undeclared database and whether it is kept or deleted. Only
+databases that Shipper created for this exact project and profile qualify; adopted
+and unmarked databases are always kept. Destroy follows the same option for databases that
+an earlier apply recorded as undeclared. Destroying the deployment also removes its
+manifest, so remove databases that it kept in cPanel.
+
 Generated `.env` files use Laravel's PHP dotenv quoting rules. They preserve
 literal values, including dollar signs, Unicode, quotes, backslashes, and line
 breaks. Laravel reads `${OTHER_VARIABLE}` in a value literally. Shipper
