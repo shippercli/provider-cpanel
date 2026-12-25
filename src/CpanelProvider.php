@@ -125,6 +125,10 @@ final class CpanelProvider implements
             $errors[] = 'Repository URL is required for cPanel Git deployment';
         }
 
+        if (\array_key_exists('reconcile_databases', $this->config) && ! \is_bool($this->config['reconcile_databases'])) {
+            $errors[] = 'cPanel reconcile_databases must be true or false';
+        }
+
         foreach ($this->databaseConfigs($project, $profile) as $database) {
             if (($database['user'] ?? '') !== '' && ($database['password'] ?? '') === '') {
                 $errors[] = "Database password is required for cPanel database user: {$database['user']}";
@@ -204,6 +208,7 @@ final class CpanelProvider implements
         foreach ($this->databaseConfigs($project, $profile) as $database) {
             $actions[] = "Create or find {$database['type']} database: {$database['name']}";
         }
+        $actions = [...$actions, ...$this->undeclaredDatabaseActions($project, $profile)];
 
         $environment = $this->environmentVariables($project, $profile);
         if ($environment !== []) {
@@ -293,6 +298,10 @@ final class CpanelProvider implements
                 $databaseState['resources'],
                 $previousManifest['databases'] ?? null,
             );
+            $undeclaredDatabases = $this->undeclaredDatabases(
+                $databaseState['resources'],
+                $previousManifest['databases'] ?? null,
+            );
 
             $method = $this->deploymentMethod($project, $profile);
             $previousRelease = $this->createReleaseBackup($project, $profile, $previousManifest);
@@ -356,7 +365,7 @@ final class CpanelProvider implements
                 'runtime' => $runtime,
                 'passenger' => $passengerState,
                 'dependencies' => $dependencyState,
-                'databases' => $databaseState['resources'],
+                'databases' => [...$databaseState['resources'], ...$undeclaredDatabases],
                 'cron' => $cronState,
                 'redirects' => $redirectState,
                 'ssl' => $sslState,
@@ -369,6 +378,12 @@ final class CpanelProvider implements
             ];
 
             $this->writeManifest($profile, $manifest);
+            if ($undeclaredDatabases !== [] && $this->reconcilesDatabases()) {
+                // The manifest still lists these databases, so a failed deletion can be retried.
+                $this->deleteUndeclaredDatabases($undeclaredDatabases);
+                $manifest['databases'] = $databaseState['resources'];
+                $this->writeManifest($profile, $manifest);
+            }
             $this->runCustomOperations($profile, 'after_apply', [
                 ...$context,
                 'manifest' => $manifest,
@@ -1922,6 +1937,92 @@ final class CpanelProvider implements
         return $current;
     }
 
+    private function reconcilesDatabases(): bool
+    {
+        return ($this->config['reconcile_databases'] ?? false) === true;
+    }
+
+    /**
+     * Manifest entries of databases that Shipper created and that are no longer declared.
+     *
+     * @param array<int, array<string, mixed>> $current
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function undeclaredDatabases(array $current, mixed $previous): array
+    {
+        $declared = [];
+        foreach ($current as $database) {
+            $declared[] = [$database['type'] ?? null, $database['name'] ?? null];
+        }
+        $undeclared = [];
+        foreach (\is_array($previous) ? $previous : [] as $database) {
+            if (\is_array($database) && (bool) ($database['database_created'] ?? false)
+                && \is_string($database['name'] ?? null) && $database['name'] !== ''
+                && ! \in_array([$database['type'] ?? null, $database['name']], $declared, true)) {
+                foreach ($current as $other) {
+                    if (($other['type'] ?? null) === ($database['type'] ?? null) && ($other['user'] ?? null) === ($database['user'] ?? null)) {
+                        // The user now belongs to the declared database.
+                        $database['user_created'] = false;
+                    }
+                }
+                $undeclared[] = [...$database, 'undeclared' => true];
+            }
+        }
+
+        return $undeclared;
+    }
+
+    /** @return list<string> */
+    private function undeclaredDatabaseActions(object $project, object $profile): array
+    {
+        try {
+            $manifest = $this->readManifest($profile);
+            if ($manifest === null || ! $this->manifestMatches($manifest, $project, $profile)) {
+                return [];
+            }
+            $declared = [];
+            foreach ($this->databaseConfigs($project, $profile) as $database) {
+                $declared[] = ['type' => $database['type'], 'name' => $this->qualifiedDatabaseName($database['name'])];
+            }
+            $undeclared = $this->undeclaredDatabases($declared, $manifest['databases'] ?? null);
+        } catch (Throwable) {
+            return ['Could not read the deployment manifest: databases that are no longer declared are not listed'];
+        }
+
+        return \array_map(fn (array $database): string => $this->reconcilesDatabases()
+            ? "Delete database and its data, no longer declared: {$database['name']}"
+            : "Keep database, no longer declared: {$database['name']} (set reconcile_databases: true to delete it)", $undeclared);
+    }
+
+    /** @param list<array<string, mixed>> $undeclared */
+    private function deleteUndeclaredDatabases(array $undeclared): void
+    {
+        foreach ($undeclared as $database) {
+            $postgresql = ($database['type'] ?? null) === 'postgresql';
+            $module = $postgresql ? 'Postgresql' : 'Mysql';
+            $name = $database['name'];
+            // An earlier attempt may have stopped after part of the deletion.
+            if ($postgresql ? $this->postgresDatabaseExists($name) : $this->mysqlDatabaseExists($name)) {
+                $this->required(
+                    $this->api()->uapi($module, 'delete_database', ['name' => $name]),
+                    "Delete undeclared cPanel database {$name}",
+                );
+            }
+
+            $user = $database['user'] ?? null;
+            if (! (bool) ($database['user_created'] ?? false) || ! \is_string($user) || $user === '') {
+                continue;
+            }
+            if ($postgresql ? $this->postgresUserExists($user) : $this->mysqlUserExists($user)) {
+                $this->required(
+                    $this->api()->uapi($module, 'delete_user', ['name' => $user]),
+                    "Delete database user {$user} of undeclared cPanel database {$name}",
+                );
+            }
+        }
+    }
+
     /**
      * @return array<string, mixed>
      */
@@ -2181,6 +2282,9 @@ final class CpanelProvider implements
 
         foreach ($databases as $database) {
             if (! \is_array($database)) {
+                continue;
+            }
+            if ((bool) ($database['undeclared'] ?? false) && ! $this->reconcilesDatabases()) {
                 continue;
             }
 

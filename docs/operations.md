@@ -81,7 +81,8 @@ project and profile. It removes only resources recorded as Shipper-created:
 
 - marker-owned cron jobs
 - Passenger application registration
-- database users and databases
+- database users and databases, except databases that are no longer declared unless
+  `reconcile_databases: true` is set
 - cPanel-managed Git repository
 - aliases and domains
 - the safe managed deployment path
